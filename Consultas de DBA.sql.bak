@@ -1,0 +1,338 @@
+/*SCRIPT PARA CONTROL DE ESPACIOS*/
+
+CREATE PROCEDURE [dbo].[DBA_ControlEspacioLibre_sp] 
+@Limite AS INT		 -- Limite tolerable en Mb    
+AS    
+--set @Limite=6000        -- seteo de megas
+
+SET NOCOUNT ON    
+DECLARE @SERVER_NAME VARCHAR(30)
+
+SET @SERVER_NAME = (SELECT @@SERVERNAME)
+PRINT 'SERVIDOR:  ' +  @SERVER_NAME
+
+-- Valida que este el mensaje de error
+   
+IF NOT EXISTS (SELECT 1 FROM master.dbo.sysmessages WHERE Error = 50013)    
+BEGIN    
+ EXEC sp_AddMessage @msgnum = 50013,    
+    @severity = 18,    
+    @msgtext = 'El disco %s del servidor %s, tiene poco espacio en disco. (%i Mb libres)' ,    
+    @with_log = 'TRUE'    
+END    
+    
+-- Declaracion de variables    
+DECLARE @Drive AS CHAR(1),    
+ @MBFree AS INT    
+    
+CREATE TABLE #Espacios    
+(Drive CHAR(1),    
+MBFree VARCHAR(20))    
+    
+INSERT INTO #Espacios    
+EXEC master.dbo.xp_fixeddrives    
+    
+DECLARE curDiscos CURSOR LOCAL READ_ONLY FOR    
+      SELECT  Drive,    
+       CONVERT(INT, MBFree)    
+      FROM #Espacios    
+OPEN curDiscos    
+FETCH NEXT FROM curDiscos INTO @Drive, @MBFree     
+WHILE (@@FETCH_STATUS = 0)    
+BEGIN    
+ -- Si encuentra algun drive con menos del @Limite    
+ IF @MBFree <= @Limite    
+ BEGIN    
+  RAISERROR (50013, 18,1, @Drive, @@SERVERNAME, @MBFree)    
+ END    
+ FETCH NEXT FROM curDiscos INTO @Drive, @MBFree     
+END    
+CLOSE curDiscos    
+DEALLOCATE curDiscos
+
+GO
+
+
+/*Ver discos */
+SELECT SUM(pending_disk_io_count) AS [Number of pending I/Os] FROM sys.dm_os_schedulers 
+
+SELECT *  FROM sys.dm_io_pending_io_requests
+
+SELECT DB_NAME(database_id) AS [Database],[file_id], io_stall_read_ms,[io_stall_write_ms],[io_stall] FROM sys.dm_io_virtual_file_stats(null,null) 
+
+select * 
+from sys.dm_db_session_space_usage spu
+join sys.dm_exec_sessions s on s.session_id = spu.session_id
+join sys.dm_exec_requests r on s.session_id = r.session_id
+cross apply sys.dm_exec_sql_text(sql_handle) t 
+order by internal_objects_alloc_page_count desc
+
+tareas (backups)
+select top 12 start_time,
+ percent_complete ,estimated_completion_time 
+ from sys.dm_exec_requests 
+order by start_time desc
+
+/*Investigacion de LOG*/
+SELECT 
+    [Transaction ID],
+    Operation,
+    Context,
+    AllocUnitName
+    
+FROM 
+    fn_dblog(NULL, NULL) 
+WHERE 
+    Operation = 'LOP_DELETE_ROWS' and AllocUnitName ='dbo.MaestroInsumos.PK_MaestroInsumos'
+    
+    
+    
+    SELECT
+    [Transaction SID], [Begin Time], Description
+FROM
+    fn_dblog(NULL, NULL)
+WHERE
+    [Transaction ID] = '0000:000133d9'
+AND
+    [Operation] = 'LOP_BEGIN_XACT'
+    
+--Then identify the user from the SID:
+
+SELECT
+    *
+FROM 
+    sysusers
+WHERE
+    [sid] = 0x73C52FFDE117CE408DC332F6CCBA83CE
+
+/* Consultas de mails */
+ select send_request_date,sent_date,sent_status,recipients,subject from sysmail_allitems
+  order by mailitem_id desc
+
+/* HISTORIAL de BACKUPS */
+SELECT B.name as Database_Name, ISNULL(STR(ABS(DATEDIFF(day, GetDate(),
+MAX(Backup_finish_date)))), 'NEVER') as DaysSinceLastBackup,
+ISNULL(Convert(char(10), MAX(backup_finish_date), 101), 'NEVER') as LastBackupDate
+FROM master.dbo.sysdatabases B
+LEFT OUTER JOIN msdb.dbo.backupset A
+ON A.database_name = B.name AND A.type = 'D'
+WHERE B.name NOT IN('tempdb', 'model')
+GROUP BY B.Name ORDER BY B.name
+
+/*ERROR LOG */
+master.dbo.xp_readerrorlog  0, 2
+
+/* memoria por base */
+DECLARE @total_buffer INT;
+
+SELECT @total_buffer = cntr_value
+   FROM sys.dm_os_performance_counters 
+   WHERE RTRIM([object_name]) LIKE '%Buffer Manager'
+   AND counter_name = 'Total Pages';
+
+;WITH src AS
+(
+   SELECT 
+       database_id, db_buffer_pages = COUNT_BIG(*)
+       FROM sys.dm_os_buffer_descriptors
+       --WHERE database_id BETWEEN 5 AND 32766
+       GROUP BY database_id
+)
+SELECT
+   [db_name] = CASE [database_id] WHEN 32767 
+       THEN 'Resource DB' 
+       ELSE DB_NAME([database_id]) END,
+   db_buffer_pages,
+   db_buffer_MB = db_buffer_pages / 128,
+   db_buffer_percent = CONVERT(DECIMAL(6,3), 
+       db_buffer_pages * 100.0 / @total_buffer)
+FROM src
+ORDER BY db_buffer_MB DESC;
+
+
+/* procesos por base */
+
+select sysdatabases.name, COUNT(*) as procesos from sysprocesses
+inner join sysdatabases on sysdatabases.dbid=sysprocesses.dbid
+group by sysdatabases.name order by procesos desc
+
+/* procesos por consumo de cpu*/
+select cmd,cpu,spid,program_name,hostname from sysprocesses where cpu > 1000
+order by cpu desc
+
+select cpu_time/1000 asCPUSeg, * from sys.dm_exec_sessions where cpu_time > 100
+order by cpu_time desc
+
+DBCC INPUTBUFFER (58)
+
+
+/* QUIEN BLOQUEA TODO????????????? */
+select loginame, cpu, memusage, physical_io, * 
+  from  master..sysprocesses a
+ where  exists ( select b.*
+     from master..sysprocesses b
+    where b.blocked > 0 and
+   b.blocked = a.spid ) and not
+ exists ( select b.*
+     from master..sysprocesses b
+    where b.blocked > 0 and
+   b.spid = a.spid ) 
+order by spid
+
+/* PODER VER DENTRO DE LOS FETCH CURSOR */
+SELECT c.session_id, es.program_name, es.login_name, es.host_name, DB_NAME(es.database_id) AS DatabaseName, c.properties, c.creation_time, c.is_open, t.text
+FROM sys.dm_exec_cursors (0) c
+LEFT JOIN sys.dm_exec_sessions AS es ON c.session_id = es.session_id
+CROSS APPLY sys.dm_exec_sql_text (c.sql_handle) t
+
+
+
+/* Procesos pendientes */
+select database_id, 
+       file_id, 
+       io_stall,
+       io_pending_ms_ticks,
+       scheduler_address 
+from sys.dm_io_virtual_file_stats(NULL, NULL) iovfs,
+     sys.dm_io_pending_io_requests as iopior
+where iovfs.file_handle = iopior.io_handle
+
+/* Requerimientos de paginacion */
+/* no es muy util pero... */
+select *
+from sys.dm_os_wait_stats  
+where wait_type like 'PAGEIOLATCH%'
+order by wait_type asc
+
+/* HOST por BASE*/
+select distinct HOSTNAME, spid from sysprocesses where dbid in( 
+select dbid from sysdatabases where name='sif')
+
+
+/* Porcentaje de ejecucion de tareas*/
+SELECT percent_complete, start_time, status, command, estimated_completion_time, cpu_time, total_elapsed_time
+FROM sys.dm_exec_requests
+
+/* Porcentaje de ejecucion de SHRINK*/
+SELECT percent_complete, start_time, status, command, estimated_completion_time/1000/60 As 'Minutes to Completion', total_elapsed_time/1000/60 As 'Minutes Elapsed', wait_type, last_wait_type
+FROM sys.dm_exec_requests
+Where command = 'DbccFilesCompact'
+
+/* TOP QUERYS por CPU */
+
+SELECT TOP 50
+	[Avg. MultiCore/CPU time(sec)] = qs.total_worker_time / 1000000 / qs.execution_count,
+	[Total MultiCore/CPU time(sec)] = qs.total_worker_time / 1000000,
+	[Avg. Elapsed Time(sec)] = qs.total_elapsed_time / 1000000 / qs.execution_count,
+	[Total Elapsed Time(sec)] = qs.total_elapsed_time / 1000000,
+	qs.execution_count,
+	[Avg. I/O] = (total_logical_reads + total_logical_writes) / qs.execution_count,
+	[Total I/O] = total_logical_reads + total_logical_writes,
+	Query = SUBSTRING(qt.[text], (qs.statement_start_offset / 2) + 1,
+		(
+			(
+				CASE qs.statement_end_offset
+					WHEN -1 THEN DATALENGTH(qt.[text])
+					ELSE qs.statement_end_offset
+				END - qs.statement_start_offset
+			) / 2
+		) + 1
+	),
+	Batch = qt.[text],
+	[DB] = DB_NAME(qt.[dbid]),
+	qs.last_execution_time,
+	qp.query_plan
+FROM sys.dm_exec_query_stats AS qs
+CROSS APPLY sys.dm_exec_sql_text(qs.[sql_handle]) AS qt
+CROSS APPLY sys.dm_exec_query_plan(qs.plan_handle) AS qp
+where qs.execution_count > 5	--more than 5 occurences
+ORDER BY [Total MultiCore/CPU time(sec)] DESC
+
+
+/* fallos en tareas de report server */
+SELECT
+    d.SubscriptionID
+   ,e.name AS ReportName
+   ,e.path AS ReportPath
+   ,d.LastStatus
+   ,d.LastRunTime
+   ,u.UserName
+FROM
+    dbo.Subscriptions d 
+JOIN 
+    dbo.Users AS u ON d.ownerid = u.UserID
+JOIN 
+    dbo.Catalog e ON itemid = report_oid
+WHERE
+    d.LastStatus like 'Failure sending mail: %'
+
+
+
+/*
+BUSCAR OBJETOS DESDE UN RID
+    RID: 14:1:145604:0  
+ 
+    DB Name - 14    RID: 10:1:301828:21    PAG: 10:1:16714977                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       
+    File ID - 1
+    Page ID : 145604
+*/
+ 
+declare @dbName sysname
+declare @dbid int
+declare @tableID int
+declare @indexID int
+declare @partionId int
+declare @pageID int
+declare @mode sysname
+ 
+set  @dbid = db_id()
+set  @dbName = db_name(@dbid)
+set  @tableID = null
+set  @indexID = null
+set  @partionId = null
+ 
+set  @pageID = 16714977
+/* Mode - LIMITED - DETAILED */
+set  @mode = 'LIMITED'
+set  @indexID = null
+ 
+select
+      tblPage.database_id
+    , db_name(tblPage.database_id) as databaseName
+    , tblPage.object_id
+    , object_name(tblPage.object_id, tblPage.database_id) as objectName
+    , tblPage.index_id
+    , tblPage.partition_id
+    , tblPage.allocation_unit_type_desc
+    , tblPage.allocated_page_file_id
+    , tblPage.allocated_page_page_id
+    , tblPage.allocation_unit_type_desc
+    , tblPage.page_type_desc
+from   sys.dm_db_database_page_allocations
+        (@dbid, @tableID, @indexID, @partionId, @mode) tblPage
+ 
+where (
+     (tblPage.allocated_page_page_id = @pageID)
+      )
+
+
+/* LLEGAR AL NOMBRE DEL OBJETO QUE ESTA BLOQUEADO*/
+select *
+from   master.dbo.sysprocesses
+where  spid > 50
+and    (
+      (blocked != 0)
+    ) 
+
+
+SELECT resource_type, resource_associated_entity_id,  
+request_status, request_mode,request_session_id,  
+resource_description   
+FROM sys.dm_tran_locks  
+WHERE resource_database_id = 10 and request_session_id=312
+
+  
+  SELECT object_name(object_id), *  
+FROM sys.partitions  
+WHERE hobt_id=72057594561822720
+
